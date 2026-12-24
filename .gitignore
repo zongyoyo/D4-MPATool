@@ -1,0 +1,6 @@
+# built by build_exe.py
+FS8C_MPA/
+*.exe
+__pycache__/
+# specification workbooks: not ours to publish
+*.xlsx
