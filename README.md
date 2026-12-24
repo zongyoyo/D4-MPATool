@@ -4,6 +4,10 @@ FS8C MPA 的指令工具（Windows）：產生和解讀 TC 封包，並透過 CO
 
 作者：Zucknight
 
+## 下載
+
+到 [Releases](https://github.com/zongyoyo/D4-MPATool/releases/latest) 下載 zip，**整個解壓縮**後執行 `FS8C_MPA\FS8C_MPA.exe`，不需要安裝 Python（64 位元 Windows 10 以上）。exe 沒有數位簽章，第一次執行時 Windows 可能會跳出警告。
+
 ## 功能
 
 - **產生封包**：14 個 TC 指令（ApID 0x10–0x1D），填好參數就會產生封包，可以複製或直接送出。
