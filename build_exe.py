@@ -49,7 +49,7 @@ def main():
         shutil.rmtree(OUT)
     APP.mkdir(parents=True)
 
-    gcc(HERE / "mpa_tc.exe", "mpa_tc.c", "tc_codec.c")
+    gcc(HERE / "mpa_tc.exe", "mpa_tc.c", "tc_codec.c", "tm_codec.c")
     gcc(OUT / "FS8C_MPA.exe", "-municode", "-mwindows", f'-DPYTHON_DLL=L"{PYTHON_DLL}"', "launcher.c")
     for name in ("mpa_tc_gui.py", "serial_port.py", "mpa_tc.exe"):
         shutil.copy2(HERE / name, APP)

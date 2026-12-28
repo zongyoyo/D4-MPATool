@@ -4,8 +4,10 @@ Usage: python mpa_tc_gui.py. Needs mpa_tc.exe and serial_port.py beside this fil
 All encoding, decoding and range checks happen in mpa_tc, all port access in serial_port; this file holds only widgets and labels.
 """
 import collections
+import csv
 import ctypes
 import datetime
+import os
 import pathlib
 import re
 import subprocess
@@ -17,13 +19,16 @@ from typing import NamedTuple
 
 import serial_port
 
-AUTHOR, VERSION = "Zucknight", "1.0.0"
-EXE = pathlib.Path(__file__).resolve().parent / "mpa_tc.exe"
+AUTHOR, VERSION = "Zucknight", "1.2.0"
+HERE = pathlib.Path(__file__).resolve().parent
+EXE = HERE / "mpa_tc.exe"
 REFRESH_MS = 150  # typing pause before the frame is rebuilt
 HV_SETS = 20
 BAUDS = (9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600)
 DEFAULT_BAUD = 115200  # MSS_UART_init of both UARTs in the MPA firmware
 POLL_MS = 30
+# project folder / log. Packed, this file is in FS8C_MPA/runtime/app: go up to the folder that holds FS8C_MPA, because build_exe.py empties FS8C_MPA itself
+LOG_DIR = (HERE.parents[2] if HERE.parts[-2:] == ("runtime", "app") else HERE) / "log"
 MAX_LINES = 5000  # oldest lines go first; keeps a day of monitoring from eating the memory
 
 # ---- look ----
@@ -38,7 +43,8 @@ NAVY, NAVY_HOVER, NAVY_ON, ON_NAVY, ON_NAVY_DIM = "#16232F", "#1F3241", "#2B4759
 PAGE, CARD, INK, MUTED, LINE = "#EEF2F5", "#FFFFFF", "#1B2730", "#5A6B78", "#CBD5DC"
 BLOCK = "#E6ECF0"  # buttons and unselected choices
 ACCENT, ACCENT_DARK, ACCENT_TINT = "#0F766E", "#0B5750", "#CDEBE5"
-BAD, BAD_TINT, NOTE_INK, NOTE_TINT = "#B3261E", "#FCE8E6", "#7A4B00", "#FFF3D6"
+SENT_FLASH, FLASH_MS = "#7FDDA0", 900  # background of a line that has just gone out
+BAD, BAD_DARK, BAD_TINT, NOTE_INK, NOTE_TINT = "#B3261E", "#8C1D18", "#FCE8E6", "#7A4B00", "#FFF3D6"
 
 # frame parts: name, first byte, end byte (negative = from the end), background
 FRAME_PARTS = [
@@ -75,6 +81,9 @@ def apply_style(root):
     style.configure("TScrollbar", background=LINE, troughcolor=CARD, bordercolor=CARD, lightcolor=LINE, darkcolor=LINE, arrowcolor=MUTED, gripcount=0)
     style.map("TScrollbar", background=[("disabled", CARD), ("active", MUTED)], lightcolor=[("disabled", CARD)], darkcolor=[("disabled", CARD)],
               arrowcolor=[("disabled", CARD)])
+    style.configure("Stop.TButton", background=BAD, foreground="white", bordercolor=BAD, lightcolor=BAD, darkcolor=BAD, font=BOLD)
+    style.map("Stop.TButton", background=[("disabled", NAVY_HOVER), ("active", BAD_DARK)], foreground=[("disabled", ON_NAVY_DIM)],
+              bordercolor=[("disabled", NAVY_HOVER), ("focus", "white")], lightcolor=[("disabled", NAVY_HOVER)], darkcolor=[("disabled", NAVY_HOVER)])
     style.configure("Main.TButton", background=ACCENT, foreground="white", bordercolor=ACCENT, lightcolor=ACCENT, darkcolor=ACCENT, font=BOLD)
     style.map("Main.TButton", background=[("disabled", LINE), ("active", ACCENT_DARK)], foreground=[("disabled", MUTED)],
               bordercolor=[("disabled", LINE), ("focus", INK)], lightcolor=[("disabled", LINE)], darkcolor=[("disabled", LINE)])
@@ -101,14 +110,14 @@ class FrameView(tk.Frame):
         super().__init__(parent, bg=CARD)
         p = lambda size: px(self, size)
         self.columnconfigure(0, weight=1)
-        legend = tk.Frame(self, bg=CARD)
+        legend = self.legend = tk.Frame(self, bg=CARD)
         legend.grid(row=0, column=0, sticky="w")
         label(legend, title, BOLD).pack(side="left", padx=(0, p(10)))
         for name, _, _, color in FRAME_PARTS:
             tk.Label(legend, text=name, font=SMALL, fg=INK, bg=color, padx=p(7)).pack(side="left", padx=(0, p(4)))
         self.message = label(self, "")
         self.message.grid(row=1, column=0, sticky="w", pady=p(8))  # above the frame: stays next to it for short and long frames
-        self.output = tk.Text(self, height=height, width=60, font=HEX_FONT, wrap="word", state="disabled", bd=0, padx=0, bg=CARD, fg=INK, spacing1=p(3), spacing3=p(3), highlightthickness=0)
+        self.output = tk.Text(self, height=height, width=40, font=HEX_FONT, wrap="word", state="disabled", bd=0, padx=0, bg=CARD, fg=INK, spacing1=p(3), spacing3=p(3), highlightthickness=0)
         self.output.grid(row=2, column=0, sticky="ew")
         for name, _, _, color in FRAME_PARTS:
             self.output.tag_configure(name, background=color)
@@ -560,9 +569,9 @@ class DecodePage(tk.Frame):
         source = card(self)
         source.grid(row=0, column=0, sticky="ew", padx=p(14), pady=p(14))
         source.columnconfigure(0, weight=1)
-        label(source, "貼上 TC 封包", TITLE).grid(row=0, column=0, sticky="w")
+        label(source, "貼上封包", TITLE).grid(row=0, column=0, sticky="w")
         ttk.Button(source, text="清除", command=lambda: self.input.delete("1.0", "end")).grid(row=0, column=1, sticky="e")
-        label(source, "十六進位，可以一次貼好幾個；空格、逗號、0x 都可以。", SMALL, MUTED).grid(row=1, column=0, sticky="w", pady=(p(2), p(8)))
+        label(source, "TC 和 TM 都可以。十六進位，可以一次貼好幾個；空格、逗號、0x 都可以。", SMALL, MUTED).grid(row=1, column=0, sticky="w", pady=(p(2), p(8)))
         self.input = tk.Text(source, height=6, font=HEX_FONT, wrap="word", undo=True, relief="flat", bg=PAGE, fg=INK, padx=p(8), pady=p(6),
                              highlightthickness=1, highlightbackground=LINE, highlightcolor=ACCENT)
         self.input.grid(row=2, column=0, columnspan=2, sticky="ew")
@@ -581,7 +590,7 @@ class DecodePage(tk.Frame):
         self.output.tag_configure("command", foreground=ACCENT, font=(*HEX_FONT, "bold"), spacing1=p(6))
         self.output.tag_configure("error", foreground=BAD, background=BAD_TINT)
         self.output.tag_configure("empty", foreground=MUTED, font=BODY)
-        label(result, "目前只能解讀 TC（Type 11），TM 回傳封包等格式確定後再加入。", SMALL, MUTED).grid(row=2, column=0, sticky="w")
+        label(result, "HVPS TMP 顯示的是感測器電壓，規格沒有提供換算成溫度的公式。", SMALL, MUTED).grid(row=2, column=0, sticky="w")
         self.refresh()
 
     def load(self, text):
@@ -593,13 +602,29 @@ class DecodePage(tk.Frame):
             self.input.edit_modified(False)
             self.refresh()
 
+    def fold(self, lines):
+        """Long lists (40 channels) side by side, read down the columns."""
+        room = max(self.output.winfo_width() // tkfont.Font(font=HEX_FONT).measure("0"), 100)
+        folded, block = [], []
+        for line in [*lines, ""]:
+            if line.startswith(" "):
+                block.append(line)
+                continue
+            width = max(map(len, block), default=0) + 2
+            columns = max(min(3, room // width), 1) if len(block) >= 12 else 1
+            rows = -(-len(block) // columns)
+            folded += ["".join(text.ljust(width) for text in block[row::rows]).rstrip() for row in range(rows)]
+            block = []
+            folded.append(line)
+        return folded[:-1]
+
     def refresh(self):
         text = self.input.get("1.0", "end").strip()
         lines = []
         if text:
             # stdin, not arguments: a long paste passes the command-line length limit
             _, out, err = run_tool("decode", stdin=text.encode("ascii", "replace").decode())
-            lines = out.splitlines() + err.splitlines()
+            lines = self.fold(out.splitlines()) + err.splitlines()
         self.output.configure(state="normal")
         self.output.delete("1.0", "end")
         for line in lines:
@@ -610,10 +635,37 @@ class DecodePage(tk.Frame):
         self.output.configure(state="disabled")
 
 
+class SessionLog:
+    """CSV of one connection, opens in Excel. The file appears with its first line."""
+
+    def __init__(self, port, folder):
+        self.path = folder / f"MPA_{port}_{datetime.datetime.now():%Y%m%d_%H%M%S}.csv"
+        self.file = None
+
+    def write(self, lines):
+        """Raises OSError when the file cannot be written."""
+        if self.file is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.file = open(self.path, "x", encoding="utf-8-sig", newline="")  # utf-8-sig: Excel takes plain UTF-8 for something else
+            csv.writer(self.file).writerow(["時間", "方向", "內容", "檢查", "資料"])
+        csv.writer(self.file).writerows(
+            [line.time.isoformat(" ", "milliseconds"), line.kind.upper(), line_name(line.data), {None: "", "": "正確"}.get(line.problem, line.problem), line.data.hex(" ").upper()]
+            for line in lines)
+        self.file.flush()  # a crash loses nothing
+
+    def close(self):
+        if self.file is not None:
+            self.file.close()
+
+
 class Line(NamedTuple):
     time: datetime.datetime
     kind: str  # "in" / "out"
     data: bytes
+
+    @property
+    def problem(self):
+        return serial_port.check_frame(self.data)
 
 
 class MonitorPage(tk.Frame):
@@ -621,23 +673,27 @@ class MonitorPage(tk.Frame):
 
     HINT = "點一條資料，這裡會顯示封包的每一段；按住滑鼠拖曳可以選好幾條。"
 
-    def __init__(self, parent, on_port, on_decode, on_move):
-        """on_port(open port or "", status text), on_decode(hex text), on_move() after the window switch changed"""
+    def __init__(self, parent, on_port, on_decode, merged, on_merge, on_standby):
+        """on_port(open port or "", status text), on_decode(hex text), on_merge() after the switch `merged` changed, on_standby() sends the standby command"""
         super().__init__(parent, bg=PAGE)
         p = lambda size: px(self, size)
         self.on_port, self.on_decode = on_port, on_decode
         self.link_class = serial_port.SerialLink
-        self.link, self.is_open = None, False
+        self.link, self.is_open, self.session = None, False, None
         self.splitter = serial_port.FrameSplitter()
         self.lines = collections.deque()
         self.counts = {"in": 0, "out": 0}
+        self.flashes = 0
         self.picked = []
         self.columnconfigure(0, weight=1)
         self.rowconfigure(2, weight=1)
 
-        self.title_bar = tk.Frame(self, bg=NAVY, padx=p(18), pady=p(10))  # only as a window of its own; docked, the main window has one
+        self.title_bar = tk.Frame(self, bg=NAVY, padx=p(18), pady=p(10))  # only as a window of its own; merged, the main window has one
         self.title_bar.grid(row=0, column=0, sticky="ew")
         label(self.title_bar, "FS8C MPA 監控", TITLE, ON_NAVY).pack(side="left")
+        self.standby_button = ttk.Button(self.title_bar, text="回到待機", style="Stop.TButton", state="disabled", command=on_standby)
+        self.standby_button.pack(side="right")
+        Block(self.title_bar, "合併視窗", merged, tick=True, font=SMALL, colors=NAVY_COLORS, command=on_merge).pack(side="right", padx=p(10))
 
         bar = card(self)
         bar.grid(row=1, column=0, sticky="ew", padx=p(14), pady=p(14))
@@ -651,8 +707,7 @@ class MonitorPage(tk.Frame):
         self.baud_box.grid(row=1, column=1, padx=p(10))
         self.connect_button = ttk.Button(bar, text="連線", style="Main.TButton", command=self.toggle)
         self.connect_button.grid(row=1, column=2)
-        self.detached = tk.BooleanVar(value=True)
-        Block(bar, "獨立視窗", self.detached, tick=True, font=SMALL, command=on_move).grid(row=1, column=4, sticky="e")
+        ttk.Button(bar, text="紀錄資料夾", command=self.open_log_folder).grid(row=1, column=4, sticky="e", padx=(p(6), 0))
         self.status = label(bar, "未連線", BODY, MUTED)
         self.status.grid(row=2, column=0, columnspan=5, sticky="w", pady=(p(8), 0))
 
@@ -698,7 +753,7 @@ class MonitorPage(tk.Frame):
         self.log.tag_configure("empty", font=BODY, foreground=MUTED)
         self.log.tag_configure("picked", background=ACCENT_TINT)
         self.log.tag_raise("sel")
-        self.log.bind("<ButtonRelease-1>", self.pick)
+        self.log.bind("<ButtonRelease-1>", self.click)
         self.log.bind("<Double-Button-1>", self.pick_and_decode)
         self.log.bind("<Control-MouseWheel>", self.wheel_font_size)
         self.set_font_size(DEFAULT_LOG_SIZE)
@@ -707,8 +762,10 @@ class MonitorPage(tk.Frame):
         detail = card(self)
         detail.grid(row=3, column=0, sticky="ew", padx=p(14), pady=p(14))
         detail.columnconfigure(0, weight=1)
-        self.view = FrameView(detail, "選取", height=4)
-        self.view.grid(row=0, column=0, sticky="ew")
+        self.view = FrameView(detail, "選取", height=5)
+        self.view.update_idletasks()  # legend width
+        self.view.grid(row=0, column=0, columnspan=2, sticky="ew")  # the button stands beside the legend, the frame uses the full width below
+        detail.columnconfigure(0, minsize=self.view.legend.winfo_reqwidth())
         self.decode_button = ttk.Button(detail, text="解讀內容", command=self.decode)
         self.decode_button.grid(row=0, column=1, sticky="ne", padx=(p(14), 0))
         self.list_ports()
@@ -738,6 +795,12 @@ class MonitorPage(tk.Frame):
             self.show_connection()
             self.poll()
 
+    def ask_connection(self):
+        """Something can only be sent after connecting: show where."""
+        if self.link is None:
+            self.set_status("還沒連線。選好 COM 後按「連線」。", BAD)
+            self.connect_button.focus_set()
+
     def show_connection(self):
         self.connect_button.configure(text="中斷" if self.link else "連線")
         self.port_box.configure(state="disabled" if self.link else "readonly")
@@ -757,6 +820,7 @@ class MonitorPage(tk.Frame):
                 new.append(Line(time, "out", value))
             elif kind == "open":
                 self.is_open = True
+                self.session = SessionLog(self.link.name, LOG_DIR)
                 self.set_status(f"已連線 {self.link.name}，{self.link.baud}", ACCENT)
                 self.show_connection()
             elif kind == "bad_bits":
@@ -770,17 +834,42 @@ class MonitorPage(tk.Frame):
         new += [Line(at, "in", data) for at, data in self.splitter.flush(datetime.datetime.now())]
         if new:
             self.add(new)
-        if self.link is not None:
+            self.save(new)
+        if self.link is None:
+            self.end_session()
+        else:
             self.after(POLL_MS, self.poll)
 
     def send(self, data):
         self.link.send(data)
 
+    def save(self, new):
+        if self.session is None:
+            return
+        try:
+            self.session.write(new)
+        except OSError as error:  # keep monitoring; the user has to know that nothing is saved any more
+            self.end_session()
+            self.set_status(f"紀錄檔寫不進去，之後的資料不會存檔：{error.strerror or error}", BAD)
+
+    def end_session(self):
+        if self.session is not None:
+            try:
+                self.session.close()
+            except OSError:  # what could not be written has been reported by save()
+                pass
+            self.session = None
+
+    def open_log_folder(self):
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        os.startfile(LOG_DIR)
+
     def close(self):
-        """Program ends: let the worker give the port back."""
+        """Program ends: let the worker give the port back, and save what it still delivered."""
         if self.link is not None:
             self.link.stop()
             self.link.thread.join(1)
+            self.poll()
 
     # ---- font size ----
 
@@ -814,7 +903,8 @@ class MonitorPage(tk.Frame):
 
     def add(self, new):
         first = not self.lines
-        follow = self.log.yview()[1] >= 0.999  # reading older lines: do not jump away
+        sent = any(line.kind == "out" for line in new)
+        follow = sent or self.log.yview()[1] >= 0.999  # reading older lines: jump only for what the user has just sent
         self.log.configure(state="normal")
         if first:
             self.log.delete("1.0", "end")
@@ -822,6 +912,8 @@ class MonitorPage(tk.Frame):
             self.lines.append(line)
             self.counts[line.kind] += 1
             self.write(line)
+            if line.kind == "out":
+                self.flash_last()
         extra = len(self.lines) - MAX_LINES
         if extra > 0:
             self.log.delete("1.0", f"{extra + 1}.0")
@@ -832,16 +924,21 @@ class MonitorPage(tk.Frame):
             self.log.see("end")
         self.show_count()
 
+    def flash_last(self):
+        """Green for a moment. The line is only written after the port took every byte, so this confirms the sending."""
+        self.flashes += 1
+        tag = f"flash{self.flashes}"  # one tag per line: line numbers move when old lines go
+        self.log.tag_configure(tag, background=SENT_FLASH)
+        self.log.tag_add(tag, "end-2l linestart", "end-1c")
+        self.after(FLASH_MS, lambda: self.log.tag_delete(tag))
+
     def write(self, line):
-        problem = serial_port.check_frame(line.data)
+        problem, name = line.problem, line_name(line.data)
         data = line.data.hex(" ").upper()
         if problem is None:
-            name = "其他資料"
             if self.as_text.get():
                 text = line.data.decode("utf-8", "replace").strip("\r\n").replace("\r", "").replace("\n", " ⏎ ")
                 data = "".join(char if char.isprintable() and char != "\ufffd" else "·" for char in text)
-        else:
-            name = frame_name(line.data)
         time = f"{line.time:%H:%M:%S}.{line.time.microsecond // 1000:03}"
         parts = [time + "\t", ("line", "time"), {"in": "← IN", "out": "→ OUT"}[line.kind] + "\t", ("line", line.kind), name + "\t", ("line", "name"), data, ("line",)]
         if problem:
@@ -870,7 +967,7 @@ class MonitorPage(tk.Frame):
 
     # ---- selection ----
 
-    def pick(self, _event=None):
+    def pick(self):
         """Whole lines: those touched by the marked text, else the clicked one."""
         marked = self.log.tag_ranges("sel")
         first, last = (self.log.index(mark) for mark in marked) if marked else (self.log.index("insert"),) * 2
@@ -883,6 +980,13 @@ class MonitorPage(tk.Frame):
             self.log.tag_add("picked", f"{first}.0", f"{first + len(lines)}.0")
         self.show_picked(lines)
 
+    def click(self, _event=None):
+        """One TM frame is explained at once; a TC or several lines wait for the button."""
+        self.pick()
+        frames = self.picked_frames()
+        if len(self.picked) == 1 and frames and frames[0][2] == 0x22:
+            self.decode()
+
     def pick_and_decode(self, _event):
         self.pick()
         self.decode()
@@ -890,7 +994,7 @@ class MonitorPage(tk.Frame):
 
     def show_picked(self, lines):
         self.picked = lines
-        self.decode_button.configure(state="normal" if self.picked_tc() else "disabled")
+        self.decode_button.configure(state="normal" if self.picked_frames() else "disabled")
         if not lines:
             self.view.message.configure(text=self.HINT, fg=MUTED)
             self.view.show("")
@@ -901,20 +1005,22 @@ class MonitorPage(tk.Frame):
             text = f"不是完整封包，{len(data)} bytes"
         else:
             text = f"{'TC' if data[2] == 0x11 else 'TM' if data[2] == 0x22 else f'Type {data[2]:02X}'} 0x{data[5]:02X} {frame_name(data)}，{len(data)} bytes，{problem or 'checksum 正確'}"
-            if data[2] == 0x22:
-                text += "。TM 資料內容等格式確定後再解讀"
         if len(lines) > 1:
             text = f"選了 {len(lines)} 條，顯示第一條：{text}"
         self.view.message.configure(text=text, fg=BAD if problem == serial_port.BAD_CHECKSUM else NOTE_INK if problem else MUTED)
         self.view.show(data.hex().upper(), parts=problem is not None)
 
-    def picked_tc(self):
-        return [line.data for line in self.picked if serial_port.check_frame(line.data) is not None and line.data[2] == 0x11]
+    def picked_frames(self):
+        return [line.data for line in self.picked if line.problem is not None]
 
     def decode(self):
-        frames = self.picked_tc()
+        frames = self.picked_frames()
         if frames:
             self.on_decode("\n".join(frame.hex(" ").upper() for frame in frames))
+
+
+def line_name(data):
+    return "其他資料" if serial_port.check_frame(data) is None else frame_name(data)
 
 
 def frame_name(frame):
@@ -933,27 +1039,37 @@ class App(tk.Tk):
         self.header = header = tk.Frame(self, bg=NAVY, padx=p(18), pady=p(10))
         header.pack(fill="x")
         label(header, "FS8C MPA 指令工具", TITLE, ON_NAVY).pack(side="left", padx=(0, p(24)))
-        label(header, "TC 規格 v2.5.1", SMALL, ON_NAVY_DIM).pack(side="right")
+        label(header, "規格 TC v2.5.1、TM v2.5.3", SMALL, ON_NAVY_DIM).pack(side="right")
         self.port_label = label(header, "", SMALL, ON_NAVY)
         self.port_label.pack(side="right", padx=p(18))
+        self.standby_frame = bytes.fromhex(run_tool("encode", "standby")[1])
+        self.standby_button = ttk.Button(header, text="回到待機", style="Stop.TButton", state="disabled", command=self.send_standby)
+        self.standby_button.pack(side="right")
         footer = tk.Frame(self, bg=NAVY, padx=p(18), pady=p(3))
         footer.pack(side="bottom", fill="x")
         label(footer, f"v{VERSION}", SMALL, ON_NAVY_DIM).pack(side="right")
         label(footer, AUTHOR, SIGNATURE, ON_NAVY).pack(side="right", padx=p(10))
-        body = tk.Frame(self, bg=PAGE)
-        body.pack(fill="both", expand=True)
+        self.panes = tk.PanedWindow(self, bg=LINE, bd=0, sashwidth=p(5), sashrelief="flat", sashcursor="sb_h_double_arrow")
+        self.panes.pack(fill="both", expand=True)
+        body = self.body = tk.Frame(self.panes, bg=PAGE)
+        self.panes.add(body, stretch="always")
+        self.panes.bind("<Map>", lambda _: self.panes.paneconfigure(body, sticky="nsew"))  # Tk skips the layout while the window is hidden and does not catch up: ask again
         body.columnconfigure(0, weight=1)
         body.rowconfigure(0, weight=1)
-        self.monitor_page = MonitorPage(body, self.port_changed, self.decode, self.move_monitor)
-        self.encode_page = EncodePage(body, channel_names, self.monitor_page.send, lambda: self.open_page("monitor"))
+        self.merged = tk.BooleanVar(value=False)  # monitor beside the pages in this window
+        Block(header, "合併視窗", self.merged, tick=True, font=SMALL, colors=NAVY_COLORS, command=self.merge_changed).pack(side="right", padx=p(10))
+        self.monitor_page = MonitorPage(self.panes, self.port_changed, self.decode, self.merged, self.merge_changed, self.send_standby)
+        self.encode_page = EncodePage(body, channel_names, self.send, self.ask_connection)
         self.decode_page = DecodePage(body)
-        self.pages = {"encode": self.encode_page, "decode": self.decode_page, "monitor": self.monitor_page}
+        self.pages = {"encode": self.encode_page, "decode": self.decode_page}
         self.encode_page.grid(row=0, column=0, sticky="nsew")
         self.decode_page.grid(row=0, column=0, sticky="nsew")
         self.page = tk.StringVar()
         self.monitor_is_window = False  # True once the page has been turned into a window of its own
-        for name, text in (("encode", "產生封包"), ("decode", "解讀封包"), ("monitor", "監控")):
+        for name, text in (("encode", "產生封包"), ("decode", "解讀封包")):
             Block(header, text, self.page, name, font=BOLD, colors=NAVY_COLORS, command=lambda: self.open_page(self.page.get())).pack(side="left", padx=(0, p(4)))
+        self.monitor_item = Block(header, "監控", self.page, "monitor", font=BOLD, colors=NAVY_COLORS, command=self.show_monitor)
+        self.monitor_item.pack(side="left")
         self.shown = "encode"  # page in this window
         self.open_page("encode")
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -961,18 +1077,29 @@ class App(tk.Tk):
         self.minsize(self.winfo_reqwidth(), self.winfo_reqheight())
 
     def open_page(self, name):
-        if name == "monitor" and self.monitor_page.detached.get():
-            self.page.set(self.shown)  # this window keeps its page
-            self.show_monitor_window()
-            return
         self.shown = name
         self.page.set(name)
         self.pages[name].tkraise()
 
-    def show_monitor_window(self):
+    def send(self, data):
+        self.monitor_page.send(data)
+        self.show_monitor()
+
+    def ask_connection(self):
+        self.show_monitor()
+        self.monitor_page.ask_connection()
+
+    def send_standby(self):
+        """No question asked: this is the way out when something goes wrong."""
+        self.send(self.standby_frame)
+
+    def show_monitor(self):
+        """Merged it is always in sight; else open its window or bring it to the front."""
+        self.page.set(self.shown)  # the menu item opens a window, it is no page of this one
+        if self.merged.get():
+            return
         page = str(self.monitor_page)
         if not self.monitor_is_window:
-            self.monitor_page.grid_forget()
             self.monitor_page.title_bar.grid(sticky="nsew")
             self.monitor_page.rowconfigure(0, minsize=self.header.winfo_reqheight())  # both bars level when the windows are side by side
             self.tk.call("wm", "manage", page)  # turns the frame itself into a window: log and connection carry over
@@ -986,31 +1113,72 @@ class App(tk.Tk):
             free_right = self.winfo_screenwidth() - right
             x = min(right, self.winfo_screenwidth() - width) if free_right >= left else max(left - width, 0)  # beside this window, on the roomier side
             self.tk.call("wm", "geometry", page, f"{width}x{height}+{max(x, 0)}+{max(self.winfo_y(), 0)}")
-        self.tk.call("wm", "deiconify", page)
+        if self.tk.call("wm", "state", page) != "normal":  # closed or minimized; on a visible window this would take the keyboard from the main one
+            self.tk.call("wm", "deiconify", page)
         self.monitor_page.tkraise()
-        self.monitor_page.focus_set()
 
-    def move_monitor(self):
-        """The page's window switch was pressed."""
-        if self.monitor_page.detached.get():
-            if self.shown == "monitor":
-                self.open_page("encode")
+    def merge_changed(self):
+        """The switch was pressed, in this window or in the monitor's."""
+        if self.merged.get():
+            self.merge_windows()
         else:
-            self.tk.call("wm", "forget", str(self.monitor_page))
+            self.split_windows()
+
+    def merge_windows(self):
+        self.update_idletasks()
+        screen, own, monitor = self.winfo_screenwidth(), self.winfo_width(), self.monitor_page
+        needed = [self.body.winfo_reqwidth(), monitor.winfo_reqwidth()]
+        least = sum(needed) + int(self.panes.cget("sashwidth"))
+        if least > screen:
+            self.merged.set(False)
+            messagebox.showinfo("螢幕寬度不夠", f"合併後的視窗至少要 {least} 點寬，這個螢幕只有 {screen} 點。\n\n請繼續使用兩個視窗，或在 Windows 設定調低顯示比例。", parent=self)
+            return
+        width = max(monitor.winfo_width(), needed[1]) if self.monitor_is_window else needed[1]
+        if self.monitor_is_window:
+            self.tk.call("wm", "forget", str(monitor))
             self.monitor_is_window = False
-            self.monitor_page.title_bar.grid_remove()
-            self.monitor_page.rowconfigure(0, minsize=0)
-            self.monitor_page.grid(row=0, column=0, sticky="nsew")
-        self.open_page("monitor")
+        monitor.title_bar.grid_remove()
+        monitor.rowconfigure(0, minsize=0)
+        self.monitor_item.pack_forget()
+        self.panes.paneconfigure(self.body, minsize=needed[0], stretch="never")  # extra width goes to the log: its lines are the longest
+        self.panes.add(monitor, minsize=needed[1], stretch="always")
+        self.split_width = own  # to go back to
+        self.update_idletasks()
+        self.minsize(least, self.winfo_reqheight())
+        if self.state() == "normal":
+            width = max(least, min(own + width, screen))
+            border = self.winfo_rootx() - self.winfo_x()
+            x = max(min(self.winfo_x(), screen - width - border), -border)
+            self.geometry(f"{width}x{max(self.winfo_height(), self.winfo_reqheight())}+{x}+{max(self.winfo_y(), 0)}")
+        if self.state() == "iconic":  # switched from the monitor's window
+            self.deiconify()
+        self.update_idletasks()
+        self.panes.sash_place(0, max(needed[0], min(own, self.winfo_width() - needed[1])), 0)
+        self.lift()
+
+    def split_windows(self):
+        self.panes.forget(self.monitor_page)
+        self.panes.paneconfigure(self.body, stretch="always")
+        self.monitor_item.pack(side="left")
+        self.update_idletasks()
+        self.minsize(self.winfo_reqwidth(), self.winfo_reqheight())
+        if self.state() == "normal":
+            self.geometry(f"{max(self.split_width, self.winfo_reqwidth())}x{self.winfo_height()}")
+        self.update_idletasks()
+        self.show_monitor()
 
     def port_changed(self, name, text):
         """name = open port, "" = none"""
         self.encode_page.set_port(name)
         self.port_label.configure(text=text if name else "")
+        for button in (self.standby_button, self.monitor_page.standby_button):
+            button.configure(state="normal" if name else "disabled")
 
     def decode(self, text):
         self.decode_page.load(text)
         self.open_page("decode")
+        if self.state() == "iconic":
+            self.deiconify()
         self.lift()
 
     def close(self):

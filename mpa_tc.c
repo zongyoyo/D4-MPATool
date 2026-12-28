@@ -3,6 +3,7 @@
  *   gcc -std=c99 -O2 -o mpa_tc mpa_tc.c tc_codec.c
  */
 #include "tc_codec.h"
+#include "tm_codec.h"
 
 #include <errno.h>
 #include <math.h>
@@ -15,7 +16,7 @@ enum { EXIT_BAD_FRAME = 1, EXIT_USAGE = 2 };
 
 static const char USAGE[] =
     "mpa_tc encode <command> [key=value ...]   print the frame as hex\n"
-    "mpa_tc decode [hex ...]                   explain frames; reads stdin when no hex is given\n"
+    "mpa_tc decode [hex ...]                   explain TC and TM frames; reads stdin when no hex is given\n"
     "mpa_tc channels                           list the ADC channel numbers used by mask=\n"
     "\n"
     "commands (numbers: decimal or 0x hex; [ ] = optional, default 0)\n"
@@ -338,12 +339,87 @@ static void print_command(const tc_command_t *cmd)
     }
 }
 
+static void print_time(const char *label, const uint8_t *t)
+{
+    unsigned year = t[0] * 256u + t[1], day = t[2] * 256u + t[3];
+
+    if (year == 0 && day == 0) printf("%snot set", label); /* the firmware sends zeros until it has received a time */
+    else printf("%sUTC %u day %u %02u:%02u:%02u.%03u", label, year, day, t[4], t[5], t[6], t[7] * 1000u / 256u);
+}
+
+static void print_digital_hk(const uint8_t *f)
+{
+    static const char *const TEMPS[4] = {"DAP temp", "PSU temp", "HVPS temp", "AFEC temp"};
+    static const char *const COUNTERS[8] = {"ADC faults", "bad header", "bad type", "bad data length", "bad arg values", "bad checksum", "bad trailer", "commands received"};
+    unsigned i, masked = 0;
+
+    printf("  mode               %s\n", f[14] == 0 ? "standby" : f[14] == 1 ? "working" : "unknown");
+    for (i = 0; i < 4; i++) printf("  %-18s %s\n", TEMPS[i], f[15 + i] ? "OK" : "out of range");
+    printf("  %-18s %s\n", "voltage, current", f[19] ? "OK" : "out of range");
+    printf("  %-18s %s\n", "attenuator", f[20] ? "open" : "closed");
+    printf("  %-18s %s\n", "time received", f[21] ? "no" : "yes");
+    printf("  %-18s 0x%02X 0x%02X\n", "power off flags", f[22], f[72]);
+    printf("  %-18s 0x%02X\n", "SW period", f[23]);
+    printf("  %-18s %.1f s\n", "HK period", f[24] * 0.1);
+    printf("  %-18s %u\n", "error", f[25]);
+    for (i = 0; i < 8; i++) printf("  %-18s %u\n", COUNTERS[i], f[31 + 2 * i] * 256u + f[32 + 2 * i]);
+    printf("  %-18s %s\n", "OBC", f[71] == 0 ? "A" : f[71] == 1 ? "B" : "unknown");
+    print_time("  last SSD IP call   ", f + 47);
+    print_time("\n  last TM sent       ", f + 55);
+    print_time("\n  last TC received   ", f + 63);
+    putchar('\n');
+    for (i = 1; i <= 40; i++) { /* mask bytes 26..30 in ADC_SET order: byte 30 = channels 1..8 */
+        if (f[30 - (i - 1) / 8] >> ((i - 1) % 8) & 1) masked++, printf("  masked %2u %s\n", i, CHANNELS[i - 1]);
+    }
+    if (masked == 0) puts("  no channel masked");
+}
+
+static void print_telemetry(const uint8_t *f)
+{
+    const char *unit;
+    unsigned    i;
+
+    switch (f[5]) {
+    case TM_TIME_LOG:
+        printf("time_log (0x20) seq=%u", f[6]);
+        print_time(" ", f + 7);
+        putchar('\n');
+        break;
+    case TM_DIGITAL_HK:
+        print_time("digital_hk (0x21) ", f + 6);
+        putchar('\n');
+        print_digital_hk(f);
+        break;
+    case TM_ANALOG_SOH:
+        printf("analog_soh (0x22) seq=%u", f[94]);
+        print_time(" ", f + 6);
+        putchar('\n');
+        for (i = 1; i <= TM_CHANNELS; i++) {
+            double value = tm_analog_value(f, i, &unit);
+            printf("  %2u %-14s %9.3f %s\n", i, CHANNELS[i - 1], value, unit);
+        }
+        break;
+    default:
+        printf("hv_feedback (0x23) seq=%u", f[20]);
+        print_time(" ", f + 6);
+        putchar('\n');
+        for (i = 1; i <= 3; i++) printf("  HV%u Ref %9.3f V\n", i, tm_hv_ref(f, i));
+        break;
+    }
+}
+
 static int decode_stream(byte_source_t *source)
 {
     static const char *const ERRORS[] = {
-        [TC_ERR_HEADER] = "bad header",     [TC_ERR_TYPE] = "not a TC frame, or unknown ApID", [TC_ERR_LENGTH] = "wrong length",
+        [TC_ERR_HEADER] = "bad header",     [TC_ERR_TYPE] = "unknown type or ApID", [TC_ERR_LENGTH] = "wrong length",
         [TC_ERR_CHECKSUM] = "bad checksum", [TC_ERR_TRAILER] = "bad trailer",                  [TC_ERR_ARG] = "value out of range",
     };
+    static const char *const TM_ERRORS[] = {
+        [TM_ERR_APID] = "unknown TM ApID", [TM_ERR_LENGTH] = "wrong length", [TM_ERR_CHECKSUM] = "bad checksum", [TM_ERR_TRAILER] = "bad trailer",
+    };
+    tm_decoder_t tm;
+    int in_tm = 0;       /* the TC decoder rests while a TM frame passes */
+    unsigned recent = 0; /* last 3 bytes */
     tc_decoder_t dec;
     tc_command_t cmd;
     unsigned long count = 0, good = 0, bad = 0;
@@ -351,8 +427,28 @@ static int decode_stream(byte_source_t *source)
 
     tc_decoder_reset(&dec);
     while ((byte = source->next(source)) >= 0) {
-        tc_status_t status = tc_decoder_feed(&dec, (uint8_t)byte, &cmd);
+        tc_status_t status;
         count++;
+        if (in_tm) {
+            tm_status_t tm_status = tm_decoder_feed(&tm, (uint8_t)byte);
+            in_tm = tm_status == TM_PENDING;
+            if (tm_status == TM_OK) {
+                good++;
+                print_telemetry(tm.frame);
+            } else if (!in_tm) {
+                bad++;
+                printf("error at byte %lu (0x%02X): %s\n", count, (unsigned)byte, TM_ERRORS[tm_status]);
+            }
+            recent = 0;
+            continue;
+        }
+        status = tc_decoder_feed(&dec, (uint8_t)byte, &cmd);
+        recent = (recent << 8 | (unsigned)byte) & 0xFFFFFFu;
+        if (status == TC_ERR_TYPE && recent == (0x55AA00u | TM_TYPE)) { /* refused by the TC decoder right behind the header: a TM frame */
+            tm_decoder_start(&tm);
+            in_tm = 1;
+            continue;
+        }
         if (status == TC_OK) {
             good++;
             print_command(&cmd);
@@ -362,7 +458,7 @@ static int decode_stream(byte_source_t *source)
         }
     }
     if (byte == SOURCE_BAD) die("input after byte %lu is not hex", count);
-    if (tc_decoder_busy(&dec)) {
+    if (in_tm || tc_decoder_busy(&dec)) {
         bad++;
         printf("error after byte %lu: frame not complete\n", count);
     } else if (good + bad == 0) {

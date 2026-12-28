@@ -1,6 +1,9 @@
 """Drives the real mpa_tc_gui widgets (window kept off screen). Usage: python test_mpa_tc_gui.py"""
+import csv
+import pathlib
 import queue
 import sys
+import tempfile
 import time
 
 import mpa_tc_gui as gui
@@ -113,7 +116,7 @@ tab.refresh()
 check(len(tab.frame_hex) == 92, "fill in current time: " + message())
 
 for paste, expected in ((SAMPLES["clk"][1] + "\n" + SAMPLES["hk"][1], ["clk (0x10)", "period=50"]), (HV, ["set20"]), ("55 AA zz", ["not hex"]),
-                        ("封包", ["not hex"]), ("55AA22000C20", ["not a TC frame"])):
+                        ("封包", ["not hex"]), ("55AA22000C20", ["frame not complete"])):
     reader.input.delete("1.0", "end")
     reader.input.insert("1.0", paste)
     app.update()  # delivers <<Modified>>
@@ -198,10 +201,14 @@ def tm(length_field, apid, size):
 
 
 ANALOG, DIGITAL = tm(0x5C, 0x22, 98), tm(0x44, 0x21, 76)  # sizes and length fields as the firmware sends them
+channel_names = [line.strip().split(" ", 1)[1] for line in gui.run_tool("channels")[1].splitlines()]
 monitor = app.monitor_page
+temp = tempfile.TemporaryDirectory()  # deleted at exit; the tests must not write into the user's log folder
+check(gui.LOG_DIR == pathlib.Path(__file__).resolve().parent / "log", f"log folder in the project {gui.LOG_DIR}")
+gui.LOG_DIR = pathlib.Path(temp.name) / "logs"
 log = lambda: monitor.log.get("1.0", "end").splitlines()
 app.open_page("encode")
-app.open_page("monitor")
+app.show_monitor()
 app.update()
 check(monitor.winfo_toplevel() == monitor and app.shown == "encode", "monitor opens as a window of its own, the main window keeps its page")
 real_ports, serial_port.list_ports = serial_port.list_ports, lambda: [("COM3", "藍牙")]
@@ -222,6 +229,9 @@ monitor.baud_box.set("fast")
 monitor.toggle()
 check(monitor.link is None and "包率" in monitor.status.cget("text"), "bad baud rate is refused")
 check(tab.send_button.cget("text") == "連線後送出…", "send button without a port")
+standby = lambda: {str(button.cget("state")) for button in (app.standby_button, monitor.standby_button)}
+check(standby() == {"disabled"}, "standby needs a port")
+check(not gui.LOG_DIR.exists(), "no log file without data")
 
 monitor.port_box.set("COM9（USB）")
 monitor.baud_box.set("115200")
@@ -233,6 +243,9 @@ check(tab.send_button.cget("text") == "送出到 COM9" and "COM9" in app.port_la
 tab.select("clk")
 tab.send_button.invoke()
 wait(lambda: len(monitor.lines) == 1, "sent frame is listed")
+flashing = lambda: [str(index) for tag in monitor.log.tag_names() if tag.startswith("flash") for index in monitor.log.tag_ranges(tag)]
+check(flashing() == ["1.0", "2.0"], f"the sent line flashes {flashing()}")
+wait(lambda: not flashing(), "the flash ends")
 check(port.sent == [bytes.fromhex(SAMPLES["clk"][1])], "bytes on the wire = the frame shown")
 port.incoming.put(ANALOG[:40])
 port.incoming.put(ANALOG[40:] + DIGITAL)
@@ -252,14 +265,76 @@ check(monitor.count.cget("text") == "收到 3　送出 1", monitor.count.cget("t
 # selection
 monitor.log.tag_add("sel", "2.3", "3.5")
 monitor.pick()
-check([line.data for line in monitor.picked] == [ANALOG, DIGITAL] and str(monitor.decode_button.cget("state")) == "disabled", "marked text picks whole lines; TM is not decoded yet")
+check([line.data for line in monitor.picked] == [ANALOG, DIGITAL] and str(monitor.decode_button.cget("state")) == "normal", "marked text picks whole lines")
+monitor.decode_button.invoke()
+app.update()
+shown = app.decode_page.output.get("1.0", "end")
+check(shown.startswith("analog_soh (0x22)") and "digital_hk (0x21)" in shown and "error" not in shown.split("digital_hk")[0], "TM opens in the decode page")
+row = next(row for row in shown.splitlines() if " 1 DAP 5V" in row)
+check("15 PSU 6V" in row and "29 PSU I 3V3 Out2" in row, f"40 channels in three columns {row!r}")
+check(all(f"{i:2} {name} " in shown for i, name in enumerate(channel_names, 1)), "no channel lost in the columns")
 check("Analog_SoH" in monitor.view.message.cget("text"), "picked frame is explained")
+
+# one click on a TM line opens its explanation; TC, text and several lines do not
+click = lambda place: (monitor.log.mark_set("insert", place), monitor.log.event_generate("<ButtonRelease-1>"), app.update())
+app.open_page("encode")
+click("2.3")
+check(app.shown == "encode", "several marked lines wait for the button")
 monitor.log.tag_remove("sel", "1.0", "end")
-monitor.log.mark_set("insert", "1.4")
-monitor.pick()
+for place in ("1.4", "4.4"):
+    click(place)
+    check(app.shown == "encode" and len(monitor.picked) == 1, f"no page change for line {place}")
+for place, name in (("2.4", "analog_soh"), ("3.4", "digital_hk")):
+    app.open_page("encode")
+    click(place)
+    check(app.shown == "decode" and app.decode_page.output.get("1.0", "end").startswith(name), f"click on TM opens {name}")
+click("1.4")
 monitor.decode_button.invoke()
 app.update()
 check(app.shown == "decode" and app.decode_page.output.get("1.0", "end").startswith("clk (0x10)"), "picked TC frame opens in the decode page")
+
+# sending brings the monitor up: closed, minimized or behind the main window
+above = lambda: app.tk.call("wm", "stackorder", app.monitor_page, "isabove", app) == 1
+state = lambda: str(app.tk.call("wm", "state", app.monitor_page))
+app.open_page("encode")
+tab.select("clk")
+count = len(port.sent)
+for hide in ("withdraw", "iconify", None):
+    if hide:
+        app.tk.call("wm", hide, app.monitor_page)
+    else:
+        app.lift()
+    app.update()
+    check(state() != "normal" if hide else not above(), f"monitor out of sight: {hide}")
+    monitor.log.see("1.0")
+    count, listed = count + 1, monitor.counts["out"] + 1
+    tab.send_button.invoke()
+    wait(lambda: monitor.counts["out"] == listed, f"listed after {hide}")
+    last = len(monitor.lines)
+    check(len(port.sent) == count and f"{last}.0" in flashing(), f"sent and flashing after {hide}")
+    app.update()  # the log scrolls when it is drawn
+    check(state() == "normal" and above() and app.shown == "encode", f"monitor on top after {hide}")
+    check(monitor.log.yview()[1] >= 0.999, "scrolled to the sent line")
+monitor.clear()
+wait(lambda: not flashing(), "clearing during a flash")
+port.sent.clear()
+tab.send_button.invoke()
+wait(lambda: len(monitor.lines) == 1, "listed after clearing")
+wait(lambda: not flashing(), "flash over")
+for data in (ANALOG, ANALOG, ANALOG):
+    port.incoming.put(data)
+wait(lambda: len(monitor.lines) == 4, "received lines")
+check(not flashing(), "received lines do not flash")
+
+# standby: one press, no question, from either window
+gui.messagebox.askokcancel = lambda *args, **options: check(False, "standby must not ask")
+check(standby() == {"normal"}, "standby ready")
+for button in (app.standby_button, monitor.standby_button):
+    button.invoke()
+wait(lambda: len(port.sent) == 3, "standby sent twice")
+check(port.sent[1:] == [bytes.fromhex(SAMPLES["standby"][1])] * 2, "standby frame")
+del port.sent[1:]
+wait(lambda: monitor.counts["out"] == 3, "standby listed")
 
 # high voltage asks first
 asked = []
@@ -273,18 +348,53 @@ check(len(asked) == 1 and len(port.sent) == 1, "high voltage not sent without a 
 answer = True
 tab.send_button.invoke()
 wait(lambda: len(port.sent) == 2, "high voltage sent after a yes")
-wait(lambda: len(monitor.lines) == 5, "listed too")
+wait(lambda: len(monitor.lines) == 7, "listed too")
 
-# dock and undock: log and connection stay
-monitor.detached.set(False)
-app.move_monitor()
+# merge and split: page, log and connection stay
+def switch():
+    app.merged.set(not app.merged.get())
+    app.merge_changed()
+    app.update()
+
+
+app.open_page("encode")
+before = app.winfo_width()
+app.winfo_screenwidth = lambda: 1000
+told = []
+gui.messagebox.showinfo = lambda *args, **options: told.append(args)
+switch()
+check(len(told) == 1 and not app.merged.get() and monitor.winfo_toplevel() == monitor, "a small screen keeps two windows and says why")
+app.winfo_screenwidth = lambda: 4000
+switch()
+check(monitor.winfo_toplevel() == app and app.shown == "encode" and monitor.is_open and len(log()) >= 5, "merged into the main window")
+check(tab.winfo_ismapped() and monitor.winfo_ismapped() and tab.winfo_rootx() + tab.winfo_width() <= monitor.winfo_rootx(), "side by side")
+check(tab.winfo_width() >= tab.winfo_reqwidth() and monitor.winfo_width() >= monitor.winfo_reqwidth(), "nothing cut off")
+monitor.view.show(ANALOG.hex())
 app.update()
-check(monitor.winfo_toplevel() == app and app.shown == "monitor" and monitor.is_open and len(log()) >= 5, "docked into the main window")
-check(not monitor.title_bar.winfo_ismapped(), "no second bar when docked")
-monitor.detached.set(True)
-app.move_monitor()
+check(monitor.view.output.bbox("end-2c") is not None, "the longest frame fits below the log")
+check(monitor.view.legend.winfo_rootx() + monitor.view.legend.winfo_width() < monitor.decode_button.winfo_rootx(), "legend and button do not overlap")
+check(not monitor.title_bar.winfo_ismapped() and not app.monitor_item.winfo_ismapped(), "no second bar and no menu item when merged")
+count = len(monitor.lines)
+tab.select("clk")
+tab.send_button.invoke()
+wait(lambda: len(monitor.lines) == count + 1, "sent while merged")
+check(app.shown == "encode" and app.page.get() == "encode", "page stays after sending")
+click(f"{next(n for n, line in enumerate(monitor.lines, 1) if line.data == ANALOG)}.4")
+check(app.shown == "decode" and monitor.winfo_ismapped(), "TM explained beside the monitor")
+app.open_page("encode")
+switch()
+check(monitor.winfo_toplevel() == monitor and state() == "normal" and app.shown == "encode" and monitor.is_open, "back to its own window")
+app.iconify()  # merging from the monitor while the main window is minimized
 app.update()
-check(monitor.winfo_toplevel() == monitor and app.shown == "encode" and monitor.is_open, "back to its own window")
+switch()
+check(app.state() == "normal" and tab.winfo_ismapped() and tab.winfo_width() >= tab.winfo_reqwidth() and monitor.winfo_width() >= monitor.winfo_reqwidth(), "merging brings a minimized window back")
+switch()
+check(app.winfo_width() == before and app.monitor_item.winfo_ismapped() and monitor.title_bar.winfo_ismapped(), f"main window as before {before} {app.winfo_width()}")
+switch()
+switch()
+check(monitor.winfo_toplevel() == monitor and app.winfo_width() == before, "again")
+del app.winfo_screenwidth
+port.sent.pop()
 
 # font size
 columns = lambda: [monitor.log.bbox(f"1.{log()[0].index(part)}")[0] for part in ("→", "讀取時間", "55 AA")]
@@ -315,7 +425,33 @@ wait(lambda: monitor.counts["in"] == 63, "all frames counted")
 check(len(monitor.lines) == 50 and len([row for row in log() if row]) == 50, "log is capped")
 port.broken = True
 wait(lambda: monitor.link is None, "unplugged port ends the link")
+check(standby() == {"disabled"}, "no standby without a port")
+files = list(gui.LOG_DIR.iterdir())
+rows = list(csv.reader(files[0].open(encoding="utf-8-sig", newline="")))
+check(len(files) == 1 and files[0].name.startswith("MPA_COM9_") and rows[0] == ["時間", "方向", "內容", "檢查", "資料"], f"one log file per connection {files}")
+check(sum(row[1] == "IN" for row in rows) > gui.MAX_LINES and rows[1][1:] == ["OUT", "讀取時間", "正確", "55 AA 11 00 04 10 10 35 FB F2"], "the file keeps what the window drops and clears")
+check([row[2:4] for row in rows[2:5]] == [["Analog_SoH", "正確"], ["Digital_HK", "長度欄換算是 74 bytes"], ["其他資料", ""]], f"names and checks {rows[2:5]}")
 check(monitor.status.cget("text") == "連線中斷" and port.closed and tab.send_button.cget("text") == "連線後送出…", "unplugged port is reported everywhere")
+
+# a folder that cannot be made: say so, keep monitoring
+gui.LOG_DIR = files[0] / "impossible"
+monitor.toggle()
+wait(lambda: monitor.is_open, "opens again")
+FakePort.last.incoming.put(ANALOG)
+wait(lambda: "紀錄檔寫不進去" in monitor.status.cget("text"), "failed log is reported")
+count = monitor.counts["in"]
+FakePort.last.incoming.put(ANALOG)
+wait(lambda: monitor.counts["in"] == count + 1 and monitor.is_open, "monitoring goes on")
+gui.LOG_DIR = pathlib.Path(temp.name) / "last"
+monitor.toggle()
+wait(lambda: monitor.link is None, "closed")
+time.sleep(0.01)
+monitor.toggle()
+wait(lambda: monitor.is_open, "third connection")
+FakePort.last.incoming.put(ANALOG[:50])  # cut off by closing the program
+time.sleep(0.05)
+monitor.close()
+check(monitor.link is None and len(next(gui.LOG_DIR.iterdir()).read_text("utf-8-sig").splitlines()) == 2, "closing the program saves what has arrived")
 monitor.clear()
 check(monitor.count.cget("text") == "收到 0　送出 0" and not monitor.lines, "clear")
 

@@ -2,5 +2,7 @@
 FS8C_MPA/
 *.exe
 __pycache__/
+# written while the monitor is connected
+log/
 # specification workbooks: not ours to publish
 *.xlsx
